@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.sapp binary
+*.png binary
+*.bz2 binary
+*.gz binary
+*.xz binary

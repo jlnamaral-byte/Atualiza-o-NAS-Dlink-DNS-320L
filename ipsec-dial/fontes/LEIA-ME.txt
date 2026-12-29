@@ -1,0 +1,6 @@
+Compilado no Ubuntu 24.04 com gcc-arm-linux-gnueabi 13.3.
+1. musl: ./configure --target=arm-linux-gnueabi --disable-shared --enable-wrapper=gcc CFLAGS="-O2 -march=armv5te -marm" CC=arm-linux-gnueabi-gcc; copiar os cabecalhos linux, asm e asm-generic de /usr/arm-linux-gnueabi/include.
+2. gmp: criar doc/Makefile.in com alvos vazios (all install clean distclean).
+3. strongSwan: aplicar plugin/share/doc/tun-sem-ipv6.patch com patch -p1.
+4. build.sh compila gmp e strongSwan (caminhos em /tmp/src; arm-cc e o compilador usado).
+5. strip em charon e swanctl, copiar para plugin/bin junto com ipsec-dial, e pack.py <plugin> <saida.sapp>.

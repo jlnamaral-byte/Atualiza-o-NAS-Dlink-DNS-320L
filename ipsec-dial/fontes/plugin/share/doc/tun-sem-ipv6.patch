@@ -1,0 +1,18 @@
+--- a/src/libstrongswan/networking/tun_device.c
++++ b/src/libstrongswan/networking/tun_device.c
+@@ -672,13 +672,11 @@
+ 		destroy(this);
+ 		return NULL;
+ 	}
+-	/* FIXME: allow this to fail? (just ignore IPv6 addrs later?) */
+ 	this->sock_v6 = socket(AF_INET6, SOCK_DGRAM, 0);
+ 	if (this->sock_v6 < 0)
+ 	{
+-		DBG1(DBG_LIB, "failed to open IPv6 socket to configure TUN device");
+-		destroy(this);
+-		return NULL;
++		/* ipsec-dial: go on without IPv6 (kernel module not loaded) */
++		DBG1(DBG_LIB, "no IPv6 socket, TUN device is IPv4 only");
+ 	}
+ 	return &this->public;
+ }

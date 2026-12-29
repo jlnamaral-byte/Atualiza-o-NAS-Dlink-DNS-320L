@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /tmp/src/musl/bin/musl-gcc -march=armv5te -marm "$@" -Wl,--start-group -lc -lgcc -Wl,--end-group

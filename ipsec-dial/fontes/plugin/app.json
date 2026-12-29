@@ -1,0 +1,18 @@
+{
+	"id": "ipsec-dial",
+	"name": "Discador IPsec",
+	"version": "0.1.0",
+	"publisher": "Projeto DNS-320L",
+	"description": {
+		"de": "IPsec-Client (IKEv1, PSK) für die Box, z. B. zu einem TP-Link TL-ER6120. Bedienung im Terminal: ipsec-dial. Experimentell.",
+		"en": "IPsec client (IKEv1, PSK) for the box, e.g. to a TP-Link TL-ER6120. Used in the terminal: ipsec-dial. Experimental."
+	},
+	"type": "system",
+	"commands": [ "ipsec-dial" ],
+	"flash": true,
+	"arch": "armv5",
+	"icon": "icon.svg",
+	"category": "network",
+	"license": "GPL-2.0-or-later",
+	"min_shareos": "0.3.0-beta.21"
+}

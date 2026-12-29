@@ -1,0 +1,250 @@
+#!/bin/sh
+# ipsec-dial - discador IPsec (IKEv1, chave pre-compartilhada) para o ShareOS.
+# Usa o strongSwan com IPsec em espaco de usuario (kernel-libipsec + TUN).
+VERSAO=0.1.0
+BASE=${IPSEC_DIAL_BASE:-/opt/shareos/sysapps/ipsec-dial}
+ETC=${IPSEC_DIAL_ETC:-/etc/ipsec-dial}
+RUN=/tmp/ipsec-dial
+CONF=$ETC/vpn.conf
+INIT=${IPSEC_DIAL_INIT:-/etc/init.d/S91ipsecdial}
+LOG=$RUN/log
+export STRONGSWAN_CONF=$RUN/strongswan.conf SWANCTL_DIR=$RUN/swanctl
+umask 077
+
+erro() { echo "ERRO: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || erro "execute como root"
+
+ler() {	# valor de uma chave; o arquivo nunca e executado
+	sed -n "s/^$1=//p" "$CONF" 2>/dev/null | head -n 1
+}
+carregar() {
+	[ -f "$CONF" ] || erro "ainda nao configurado: execute 'ipsec-dial configurar'"
+	ROTEADOR=$(ler ROTEADOR) REDE=$(ler REDE) IP_VPN=$(ler IP_VPN) CHAVE=$(ler CHAVE)
+	ID_NAS=$(ler ID_NAS) ID_ROTEADOR=$(ler ID_ROTEADOR) FASE1=$(ler FASE1) FASE2=$(ler FASE2)
+	PFS=$(ler PFS) MODO=$(ler MODO)
+	validar
+}
+ip_ok() { echo "$1" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i>255)exit 1}'; }
+rede_ok() {	# a.b.c.d/n, com os bits de host zerados
+	echo "$1" | awk -F/ 'function p(n,r){r=1;while(n-->0)r*=2;return r}
+		NF!=2||$2!~/^[0-9]+$/||$2<8||$2>32{exit 1}
+		{n=split($1,o,".");if(n!=4)exit 1;v=0;for(i=1;i<=4;i++){if(o[i]!~/^[0-9]+$/||o[i]>255)exit 1;v=v*256+o[i]}
+		if(v%p(32-$2)!=0)exit 1}'
+}
+sobrepoe() {	# duas redes a.b.c.d/n se cruzam?
+	awk -v a="$1" -v b="$2" 'function w(n,r){r=1;while(n-->0)r*=2;return r}
+		function n(x,o){split(x,o,".");return((o[1]*256+o[2])*256+o[3])*256+o[4]}
+		BEGIN{split(a,p,"/");split(b,q,"/");m=(p[2]<q[2])?p[2]:q[2];s=w(32-m);exit !(int(n(p[1])/s)==int(n(q[1])/s))}'
+}
+cripto() { case $1 in 3des) echo 3des;; aes128) echo aes128;; aes192) echo aes192;; aes256) echo aes256;; *) return 1;; esac; }
+grupo() { case $1 in dh2) echo modp1024;; dh5) echo modp1536;; dh14) echo modp2048;; *) return 1;; esac; }
+fase1() {	# formato do TP-Link: sha1-aes256-dh5
+	h=${1%%-*}; r=${1#*-}; c=${r%%-*}; g=${r#*-}
+	case $h in md5|sha1|sha256) ;; *) return 1;; esac
+	c=$(cripto "$c") && g=$(grupo "$g") && echo "$c-$h-$g"
+}
+fase2() {	# formato do TP-Link: esp-sha1-aes256
+	r=${1#esp-}; [ "$r" != "$1" ] || return 1
+	h=${r%%-*}; c=$(cripto "${r#*-}") || return 1
+	case $h in md5|sha1|sha256) ;; *) return 1;; esac
+	if [ -n "$2" ]; then g=$(grupo "$2") && echo "$c-$h-$g"; else echo "$c-$h"; fi
+}
+validar() {
+	echo "$ROTEADOR" | grep -qE '^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$' || erro "endereco do roteador invalido"
+	rede_ok "$REDE" || erro "rede remota invalida (exemplo: 192.168.0.0/24)"
+	[ -z "$IP_VPN" ] || ip_ok "$IP_VPN" || erro "IP do NAS na VPN invalido"
+	for i in "$ID_NAS" "$ID_ROTEADOR"; do
+		echo "$i" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$' || erro "identificacao invalida (letras, numeros, ponto, hifen)"
+	done
+	[ ${#CHAVE} -ge 8 ] || erro "a chave precisa de pelo menos 8 caracteres"
+	case $CHAVE in *[!A-Za-z0-9._@%+=:,!-]*) erro "a chave so pode ter letras, numeros e . _ @ % + = : , ! -";; esac
+	P1=$(fase1 "$FASE1") || erro "Fase 1 invalida (exemplo: sha1-aes256-dh5)"
+	P2=$(fase2 "$FASE2" "$PFS") || erro "Fase 2 ou PFS invalido (exemplo: esp-sha1-aes256)"
+	case $MODO in agressivo) AG=yes;; principal) AG=no;; *) erro "modo invalido (agressivo ou principal)";; esac
+}
+conflito() {	# a rede remota nao pode ser a mesma do NAS
+	for n in $(ip -4 addr show 2>/dev/null | sed -n 's/^ *inet \([0-9.]*\/[0-9]*\).*/\1/p'); do
+		case $n in 127.*|"$IP_VPN"/*) continue;; esac
+		if sobrepoe "$n" "$REDE"; then
+			erro "a rede remota $REDE coincide com a rede do NAS ($n). Mude a faixa de IP de um dos lados."
+		fi
+	done
+}
+pergunta() {	# texto, valor padrao
+	if [ -n "$2" ]; then printf '%s [%s]: ' "$1" "$2" >&2; else printf '%s: ' "$1" >&2; fi
+	read -r x || exit 1
+	echo "${x:-$2}"
+}
+configurar() {
+	if [ -f "$CONF" ]; then
+		for k in ROTEADOR REDE IP_VPN CHAVE ID_NAS ID_ROTEADOR FASE1 FASE2 PFS MODO; do eval "$k=\$(ler $k)"; done
+	fi
+	ROTEADOR=$(pergunta "IP publico ou DDNS do TL-ER6120" "$ROTEADOR")
+	REDE=$(pergunta "Rede local atras do roteador" "${REDE:-192.168.0.0/24}")
+	IP_VPN=$(pergunta "IP do NAS na VPN, fora das duas redes" "${IP_VPN:-10.77.0.2}")
+	ID_ROTEADOR=$(pergunta "Local ID do roteador" "${ID_ROTEADOR:-er6120}")
+	ID_NAS=$(pergunta "Remote ID do roteador (identifica o NAS)" "${ID_NAS:-nas}")
+	MODO=$(pergunta "Exchange Mode: agressivo ou principal" "${MODO:-agressivo}")
+	FASE1=$(pergunta "Proposal da Phase-1" "${FASE1:-sha1-aes256-dh5}")
+	FASE2=$(pergunta "Proposal da Phase-2" "${FASE2:-esp-sha1-aes256}")
+	PFS=$(pergunta "PFS: nenhum, dh2, dh5 ou dh14" "${PFS:-nenhum}")
+	[ "$PFS" = nenhum ] && PFS=
+	printf 'Pre-shared Key (nao aparece ao digitar%s): ' "${CHAVE:+; Enter mantem a atual}" >&2
+	stty -echo 2>/dev/null; read -r x; stty echo 2>/dev/null; echo >&2
+	CHAVE=${x:-$CHAVE}
+	validar; conflito
+	mkdir -p "$ETC" && chmod 700 "$ETC" || erro "nao consegui criar $ETC"
+	for k in ROTEADOR REDE IP_VPN CHAVE ID_NAS ID_ROTEADOR FASE1 FASE2 PFS MODO; do eval "echo \"$k=\$$k\""; done > "$CONF.novo" &&
+		mv "$CONF.novo" "$CONF" || erro "nao consegui gravar $CONF"
+	echo "Configuracao salva. Agora: ipsec-dial conectar"
+}
+pid() {	# PID do nosso charon, se estiver rodando
+	p=$(cat "$RUN/charon.pid" 2>/dev/null)
+	[ -n "$p" ] && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q "bin/charon" && echo "$p"
+}
+no_ar() { "$BASE/bin/swanctl" --list-sas 2>/dev/null | grep -q INSTALLED; }
+gerar() {
+	if [ -e "$RUN" ] || [ -L "$RUN" ]; then
+		[ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -O "$RUN" ] || erro "$RUN existe e nao pertence ao root"
+	fi
+	mkdir -p "$RUN/swanctl" && chmod 700 "$RUN"
+	cat > "$RUN/strongswan.conf" <<-F
+	charon {
+	  # rotas na tabela principal: nao depende de regras de roteamento
+	  routing_table = 0
+	  retry_initiate_interval = 30
+	  threads = 16
+	  filelog {
+	    log {
+	      path = $LOG
+	      time_format = %d/%m %H:%M:%S
+	      default = 1
+	      enc = 0
+	      net = 0
+	      flush_line = yes
+	    }
+	  }
+	}
+	F
+	cat > "$RUN/swanctl/swanctl.conf" <<-F
+	connections {
+	  roteador {
+	    version = 1
+	    aggressive = $AG
+	    remote_addrs = $ROTEADOR
+	    proposals = $P1
+	    encap = yes
+	    dpd_delay = 30s
+	    dpd_timeout = 90s
+	    keyingtries = 0
+	    local {
+	      auth = psk
+	      id = fqdn:$ID_NAS
+	    }
+	    remote {
+	      auth = psk
+	      id = fqdn:$ID_ROTEADOR
+	    }
+	    children {
+	      lan {
+	        local_ts = dynamic
+	        remote_ts = $REDE
+	        esp_proposals = $P2
+	        life_time = 28800s
+	        rekey_time = 25200s
+	        start_action = start
+	        close_action = start
+	        dpd_action = restart
+	      }
+	    }
+	  }
+	}
+	secrets {
+	  ike-roteador {
+	    id = fqdn:$ID_ROTEADOR
+	    secret = "$CHAVE"
+	  }
+	}
+	F
+	[ -z "$IP_VPN" ] || sed -i "s|local_ts = .*|local_ts = $IP_VPN/32|" "$RUN/swanctl/swanctl.conf"
+}
+ligar() {
+	carregar
+	[ -c /dev/net/tun ] || erro "este firmware nao tem suporte a tunel (TUN)"
+	conflito
+	[ -z "$(pid)" ] || desligar
+	gerar
+	[ -f "$LOG" ] && tail -n 200 "$LOG" > "$LOG.antigo"; : > "$LOG"
+	rm -f "$RUN/charon.vici" "$RUN/charon.pid"
+	# o IP fica no lo; o aparelho precisa dele para responder pela VPN
+	[ -z "$IP_VPN" ] || ip addr add "$IP_VPN/32" dev lo 2>/dev/null
+	echo "$IP_VPN" > "$RUN/ip"
+	setsid "$BASE/bin/charon" </dev/null >/dev/null 2>&1 &
+	# o charon leva alguns segundos ate aceitar a configuracao
+	n=0; until timeout 10 "$BASE/bin/swanctl" --load-all >"$RUN/carga" 2>&1; do
+		n=$((n+1)); [ $n -gt 20 ] && { tail -n 8 "$LOG" >&2; tail -n 3 "$RUN/carga" >&2; desligar; erro "o charon nao iniciou"; }
+		sleep 1
+	done
+}
+conectar() {
+	ligar
+	echo "Discando para $ROTEADOR..."
+	n=0; while [ $n -lt 40 ]; do
+		no_ar && { echo "CONECTADO: rede $REDE acessivel pela VPN"; return 0; }
+		n=$((n+1)); sleep 1
+	done
+	echo "Ainda sem conexao; o NAS continua tentando. Ultimas linhas do log:" >&2
+	tail -n 12 "$LOG" >&2; return 1
+}
+desligar() {
+	p=$(pid)
+	if [ -n "$p" ]; then
+		kill "$p"; n=0
+		while [ -n "$(pid)" ]; do n=$((n+1)); [ $n -gt 15 ] && { kill -9 "$p"; sleep 1; break; }; sleep 1; done
+	fi
+	x=$(cat "$RUN/ip" 2>/dev/null); [ -z "$x" ] || ip addr del "$x/32" dev lo 2>/dev/null
+	rm -f "$RUN/ip" "$RUN/charon.pid" "$RUN/charon.vici"; rm -rf "$RUN/swanctl"
+}
+estado() {
+	if [ -z "$(pid)" ]; then echo "DESLIGADO"; return 1; fi
+	if no_ar; then echo "CONECTADO"; r=0; else echo "TENTANDO CONECTAR"; r=1; fi
+	"$BASE/bin/swanctl" --list-sas 2>/dev/null; return $r
+}
+autoinicio() {
+	case $1 in
+	ligar)
+		carregar
+		cat > "$INIT" <<-F
+		#!/bin/sh
+		# criado por ipsec-dial
+		[ -x /opt/shareos/bin/ipsec-dial ] || exit 0
+		case "\$1" in
+		start) (sleep 20; /opt/shareos/bin/ipsec-dial iniciar) </dev/null >/dev/null 2>&1 & ;;
+		stop) /opt/shareos/bin/ipsec-dial desconectar ;;
+		esac
+		F
+		chmod 755 "$INIT"; echo "A VPN vai conectar quando o NAS ligar.";;
+	desligar) rm -f "$INIT"; echo "A VPN nao conecta mais sozinha.";;
+	*) erro "use: ipsec-dial autoinicio ligar|desligar";;
+	esac
+}
+case $1 in
+configurar) configurar;;
+conectar) conectar;;
+iniciar) ligar;;
+desconectar) desligar; echo "DESLIGADO";;
+estado) estado;;
+log) cat "$LOG" 2>/dev/null || echo "sem log";;
+autoinicio) autoinicio "$2";;
+remover-tudo) desligar; rm -f "$INIT" "$CONF"; rmdir "$ETC" 2>/dev/null; rm -rf "$RUN"
+	echo "Configuracao apagada. Agora desinstale o app em Apps > Installed.";;
+*) cat <<F
+ipsec-dial $VERSAO
+  configurar                  informar roteador, rede e chave
+  conectar | desconectar      ligar ou desligar a VPN
+  estado | log                ver a situacao e o registro
+  autoinicio ligar|desligar   conectar quando o NAS ligar
+  remover-tudo                desligar e apagar a configuracao
+F
+;;
+esac
